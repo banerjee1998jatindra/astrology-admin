@@ -1,0 +1,399 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Cookie;
+use Illuminate\Support\Facades\Crypt;
+
+use App\Models\Cart;
+use App\Models\Order;
+use App\Models\OrderItems;
+use App\Models\Country;
+use App\Models\State;
+use App\Models\User;
+use App\Models\City;
+use App\Models\Coupon;
+use App\Models\AddressBook;
+use App\Models\CouponUsage;
+use App\Models\Product;
+use App\Models\ProductVariationOption;
+use App\Models\MlmSetting;
+use App\Models\Transaction;
+use App\Services\PaymentGatewayService;
+use Razorpay\Api\Api;
+use App\Services\NotificationService;
+use Illuminate\Support\Facades\DB;
+use Throwable;
+use Illuminate\Support\Facades\Log;
+
+
+class CheckoutController extends Controller
+{
+    public function index(Request $request){
+
+        $userId = Auth::check() ? Auth::id() : $request->guest_user_id;
+        $cart_items = Cart::with('product')
+                ->where('user_id', $userId)
+                ->orWhere('user_id',$request->guest_user_id)
+                ->get()
+                ->map(function ($item) {
+                    $item->product->image_url = $item->product->getMedia('product_image')
+                        ->firstWhere('custom_properties.is_main', true)?->getUrl();
+
+                    $variations = $item->productVariationOption()
+                    ->map(function ($v) {
+                        if($v->variation_type == 'image'){
+                            $v->value = $v->getMedia('variation_options_image')->first()?->getUrl();
+                        }
+                        return $v;
+                    });
+
+                    // If variation exists, add the variation name and price
+                    $item->variation_name = $variations->pluck('variation_name')->join(', ');
+                    $item->variation_price = $variations->sum('price');
+                    $item->variations = $variations;
+                    return $item;
+                });
+        if($cart_items->isNotEmpty()){
+            $countrys = Country::where('is_visible',1)->get();
+            $address = AddressBook::with(['shippingCountry','shippingState','shippingCity'])->where('user_id',Auth::id())->get();
+            return response()->json([
+                'status'=>true, 
+                'message'=>'data fetched successfully',
+                'countrys' =>$countrys,
+                'address' => $address,
+                'cart_items' => $cart_items
+            ]);
+        }else{
+            return response()->json(['status'=>false, 'message'=> 'Your Cart is empty']);
+        }
+    }
+
+    public function process_checkout(Request $request)
+    {
+        $request->validate([
+            'addrradio' => 'required',
+        ]);
+        
+        $userID = Auth::id();
+        if($request->addrradio == 'fornewaddr'){
+            $this->saveaddress($request);
+        }else{
+            $address_id = $request->addrradio;
+            $this->clear_default_address($userID);
+            AddressBook::where('user_id',$userID)->where('id',$address_id)->update(['is_default' => 1]);
+        }
+
+        if ($request->payment_method == 'razorpay') {
+
+            $gatewayService = new PaymentGatewayService();
+            $gateway = $gatewayService->getActiveGateway($request->payment_method);
+            if (!$gateway) {
+                return response()->json([
+                    'status' => false,
+                    'message' => 'Payment gateway not available'
+                ]);
+            }
+
+            $credentials = $gateway->credentials;
+
+            $cartTotal = calculate_cart_total($request->guest_user_id);
+            $amount = $cartTotal * 100;
+
+            $coupon = Coupon::where('coupon_code', $request->coupon_code)
+                ->where('status', 1)
+                ->whereDate('valid_from', '<=', now())
+                ->whereDate('valid_to', '>=', now())
+                ->first();
+
+            if ($coupon) {
+                if ($coupon->usage_limit > 0) {
+
+                    $alreadyUsed = CouponUsage::where('user_id', Auth::id())
+                        ->where('coupon_id', $coupon->id)
+                        ->exists();
+
+                    if (!$alreadyUsed) {
+
+                        $discount = ($cartTotal * $coupon->discount) / 100;
+                        $finalAmount = max(0, $cartTotal - $discount);
+
+                        $amount = $finalAmount * 100;
+                    }
+                }
+            }
+             
+            $api = new Api($credentials['key_id'], $credentials['key_secret']);
+
+            $order = $api->order->create([
+                'receipt' => 'order_' . time(),
+                'amount' => $amount,
+                'currency' => 'INR',
+            ]);
+            
+            return response()->json([
+                'status' => true,
+                'razorpay' => true,
+                'order_id' => $order->id,
+                'amount' => $amount,
+                'key' => $credentials['key_id'],
+                'user' => Auth::user(),
+            ]);
+        } elseif ($request->payment_method == 'cod') {
+            $response = $this->place_order('COD',null, $request->guest_user_id, $request->coupon_code);
+            return $response;
+        }
+    }
+
+    public function razorpay_callback(Request $request)
+    {
+        $gatewayService = new PaymentGatewayService();
+        $gateway = $gatewayService->getActiveGateway('razorpay');
+        $credentials = $gateway->credentials;
+        try {
+            $api = new Api($credentials['key_id'], $credentials['key_secret']);
+            $payment = $api->payment->fetch($request->razorpay_payment_id);
+
+            if ($payment->status == 'captured') {
+                $response = $this->place_order('Razorpay',$request->razorpay_payment_id, $request->guest_user_id, $request->coupon_code);
+                return $response;
+            } else {
+                return response()->json(['status' => false, 'message' => 'Payment failed.']);
+            }
+        } catch (\Exception $e) {
+            return response()->json(['status' => false,  'message' => $e->getMessage(),
+        'file' => $e->getFile(),
+        'line' => $e->getLine(),]);
+        }
+    }
+
+    protected function clear_default_address($user_id){
+        AddressBook::where('user_id',$user_id)->update(['is_default' => 0]);
+    }
+
+    protected function saveaddress(Request $request){
+        $validator = Validator::make($request->all(), [
+            'first_name' => 'required|regex:/^[a-zA-Z\s]+$/|max:255',
+            'last_name' => 'required|regex:/^[a-zA-Z\s]+$/|max:255',
+            'email' => 'required|email',
+            'phone' => 'required|digits:10|regex:/^[6789]/',
+            'country' => 'required|exists:countries,id',
+            'state' => 'required|exists:states,id',
+            'city' => 'nullable|exists:cities,id',
+            'pincode' => 'required|digits:6',
+            'address' => 'nullable|string|max:255',
+        ],[
+            'pincode.digits' => 'The pincode must be exactly 6 digits.',
+        ]);
+        if ($validator->fails()) {
+            return redirect()->back()->withErrors($validator->errors())->withInput();
+        }
+
+        $this->clear_default_address(Auth::id());
+
+        $address = new AddressBook();
+        $address->user_id = Auth::id();
+        $address->shipping_first_name = $address->billing_first_name = $request->first_name;
+        $address->shipping_last_name = $address->billing_last_name = $request->last_name;
+        $address->shipping_email = $address->billing_email = $request->email;
+        $address->shipping_phone_number = $address->billing_phone_number = $request->phone;
+        $address->shipping_address = $address->billing_address = $request->address;
+        $address->shipping_country = $address->billing_country = $request->country;
+        $address->shipping_state = $address->billing_state = $request->state;
+        $address->shipping_city = $address->billing_city = $request->city;
+        $address->shipping_zip_code = $address->billing_zip_code = $request->pincode;
+        $address->is_default = 1;
+        $address->addl_info = $request->order_note;
+        $address->save();
+    }
+
+    protected function place_order(string $payment_method = null,$razorpay_payment_id = null,$guest_user_id,$coupone_code = null){
+
+        DB::beginTransaction();
+
+        try {
+        
+            $cart_items = Cart::where('user_id', Auth::id())->orWhere('user_id',$guest_user_id)->get();
+            if($cart_items){
+
+                $cart_sub_total = calculate_cart_total($guest_user_id);
+                $coupone_discount = 0.00;
+                $finalAmount = $cart_sub_total;
+
+                if ($coupone_code) {
+
+                    $coupon = Coupon::where('coupon_code', $coupone_code)
+                        ->where('status', 1)
+                        ->whereDate('valid_from', '<=', now())
+                        ->whereDate('valid_to', '>=', now())
+                        ->first();
+
+                    if ($coupon) {
+                        if ($coupon->usage_limit > 0) {
+
+                            $alreadyUsed = CouponUsage::where('user_id', Auth::id())
+                                ->where('coupon_id', $coupon->id)
+                                ->exists();
+
+                            if (!$alreadyUsed) {
+
+                                $coupone_discount = ($cart_sub_total * $coupon->discount) / 100;
+                                $finalAmount = max(0, $cart_sub_total - $coupone_discount);
+
+                                $coupon->usage_limit = $coupon->usage_limit - 1;
+                                $coupon->update();
+
+                                $CouponUsage = new CouponUsage();
+                                $CouponUsage->user_id = Auth::id();
+                                $CouponUsage->coupon_id = $coupon->id;
+                                $CouponUsage->save();
+                            }
+                        }
+                    }
+                }
+
+                $payment_status = ($payment_method == 'Razorpay' || $payment_method == 'direct_bonus_wallet') 
+                ? 'success' 
+                : 'pending';
+
+                $pay_method =  $payment_method == 'direct_bonus_wallet' ? 'Wallet' : $payment_method;
+
+                $order = new Order();
+                $order->order_number = generateOrderNumber();
+                $order->user_id = Auth::id();
+                $order->address_book_id = AddressBook::where('user_id', Auth::id())->where('is_default', 1)->value('id');
+                $order->coupone_code = $coupone_code;
+                $order->coupone_discount = $coupone_discount;
+                $order->price_subtotal = $cart_sub_total;
+                $order->price_gst = 0.00;
+                $order->price_shipping = 0.00;
+                $order->total_amount = $finalAmount;
+                $order->discounted_price = $cart_sub_total-$order->total_amount;
+                $order->payment_method = $pay_method;
+                $order->payment_status = $payment_status;
+                $order->transaction_id = $razorpay_payment_id;
+
+                if($razorpay_payment_id != null){
+                    $order->payment_date = now();
+                }
+                $order->save();
+
+                update_order_number($order->id, $order->order_number);
+
+                foreach($cart_items as $cart_item){
+                    $order_item = new OrderItems();
+                    $order_item->order_id = $order->id;
+                    $order_item->product_id = $cart_item->product_id;
+                    $order_item->product_variation_options_id = $cart_item->product_variation_options_id;
+                    $order_item->product_name = $cart_item->product->name;
+
+                    $order_item->quantity = $cart_item->quantity;
+
+                    if($cart_item->product->product_type == 'attribute'){
+                        $vamount = 0.0;
+                        $variation_name = '';
+                        foreach($cart_item->product_variation_options_id as $v){
+                            $firstOption = ProductVariationOption::where('id',$v)->first();
+                            $vamount = $firstOption->price + $vamount;
+                            if($firstOption->variation_type == 'image'){
+                                $variation_name .= ' (' . $firstOption->variation_name . ')';
+                            }else{
+                                $variation_name .= ' (' . $firstOption->variation_name . ' '. $firstOption->value  . ')';
+                            }
+                        } 
+                        $order_item->price = $vamount;
+                        $order_item->subtotal = $vamount * $cart_item->quantity;
+                        $order_item->product_name = $cart_item->product->name. $variation_name;
+
+                    }elseif($cart_item->product->product_type == 'gems'){
+
+                        $selectedCarat = $cart_item->carat;
+                        $totalPrice = $cart_item->product->total_price;
+                        $totalCarat = $cart_item->product->carat;
+
+                        $perCaratPrice = $totalPrice / $totalCarat;
+                        $amount = $perCaratPrice * $selectedCarat;
+
+                        $order_item->price = $amount;
+                        $order_item->subtotal = $amount * $cart_item->quantity;
+                        $order_item->carat = $cart_item->carat;
+            
+                    }else{
+                        $order_item->price = $cart_item->product->total_price;
+                        $order_item->subtotal = $cart_item->product->total_price * $cart_item->quantity;
+                    }
+
+
+                    $order_item->save();
+
+                    // **Stock Deduction Logic**
+                    if($cart_item->product->product_type == 'attribute'){
+                        foreach($cart_item->product_variation_options_id as $v){
+                            ProductVariationOption::where('id', $v)->decrement('stock', $cart_item->quantity);
+                        } 
+
+                    }else{
+                        Product::where('id', $cart_item->product_id)->decrement('stock', $cart_item->quantity);
+                    }
+                }
+
+                
+                $user = User::find(Auth::user()->id);
+
+                //clear cart
+                $cartItems = Cart::where(function ($query) use ($guest_user_id) {
+                    $query->where('user_id', Auth::id())
+                    ->orWhere('user_id', $guest_user_id);
+                })->get();
+
+                Cart::whereIn('id', $cartItems->pluck('id'))->delete();
+                app(NotificationService::class)->send(
+                    userId: Auth::id(),
+                    title: 'New Order Received',
+                    message: "A new order (#{$order->order_number}) has been placed and is awaiting confirmation.",
+                    type: 'order',
+                    relatedId: $order->id,
+                    relatedType: 'App\\Models\\Order'
+                );
+
+                DB::commit();
+
+                return response()->json([
+                    'status' => true,
+                    'message' => 'Order placed successfully',
+                    'order_number' => $order->order_number
+                ]);
+            }
+
+        } catch (Throwable $e) {
+
+            DB::rollBack();
+
+            Log::error('Order placement failed', [
+                'user_id' => Auth::id(),
+                'error'   => $e->getMessage(),
+                'file'    => $e->getFile(),
+                'line'    => $e->getLine(),
+            ]);
+
+            return response()->json([
+                'status' => false,
+                'message' => 'Something went wrong while placing the order. Please try again.'
+            ], 500);
+        }
+    }
+
+    public function invoice(string $order_number){
+        $order = Order::where('order_number',$order_number)->first();
+        if($order){
+            $buyer_details = User::find($order->user_id);
+            $address_book = AddressBook::find($order->address_book_id);
+            $order_items = $order->items;
+            return view('site.checkout.invoice',compact('order','buyer_details','order_items','address_book'));
+        }
+    }
+}

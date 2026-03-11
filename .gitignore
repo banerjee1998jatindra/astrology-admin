@@ -1,0 +1,51 @@
+# Logs
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Environment files
+.env
+.env.backup
+.env.production
+
+# IDE / Editor files
+.idea/
+.vscode/
+.fleet/
+.zed/
+.phpactor.json
+
+# PHPUnit
+.phpunit.result.cache
+.phpunit.cache/
+
+# Nova
+.nova/
+
+# Auth
+/auth.json
+
+# Node
+/node_modules/
+
+# Build / Vite
+/public/build/
+/public/hot/
+
+# Storage (symlinked in production)
+#public/storage/
+
+# Laravel storage keys & cache
+/storage/*.key
+/storage/pail/
+/database/seeders/
+
+# Vendor
+/vendor/
+
+# Homestead
+Homestead.json
+Homestead.yaml
+
